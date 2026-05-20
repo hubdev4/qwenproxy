@@ -85,3 +85,27 @@ test('StreamingToolParser: buffers partial Bengali delimiter without leaking raw
   assert.strictEqual(res2.toolCalls.length, 1);
   assert.strictEqual(res2.toolCalls[0].name, 'session_search');
 });
+
+test('StreamingToolParser: malformed Bengali tool block is suppressed on flush', () => {
+  const parser = new StreamingToolParser();
+
+  const res1 = parser.feed('ত{"name":"get_fact", "get_fact", "arguments":{"key":"codename"}}');
+  assert.strictEqual(res1.text, '');
+  assert.strictEqual(res1.toolCalls.length, 0);
+
+  const res2 = parser.flush();
+  assert.strictEqual(res2.text, '');
+  assert.strictEqual(res2.toolCalls.length, 0);
+});
+
+test('StreamingToolParser: orphaned Bengali tool tail is suppressed', () => {
+  const parser = new StreamingToolParser();
+
+  const res1 = parser.feed('\n\nkey":"etapa"}}✨');
+  assert.strictEqual(res1.text, '');
+  assert.strictEqual(res1.toolCalls.length, 0);
+
+  const res2 = parser.flush();
+  assert.strictEqual(res2.text, '');
+  assert.strictEqual(res2.toolCalls.length, 0);
+});

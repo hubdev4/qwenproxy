@@ -7,9 +7,57 @@
 
 import { getQwenHeaders, getBasicHeaders } from './playwright.ts';
 import { v4 as uuidv4 } from 'uuid';
+import { devLog, hashText, snippet } from '../utils/logger.ts';
 
 const sessionStates: Record<string, string | null> = (globalThis as any)._sessionStates || {};
 (globalThis as any)._sessionStates = sessionStates;
+
+const upstreamChatLockState: { tail: Promise<void> } = (globalThis as any)._upstreamChatLockState || { tail: Promise.resolve() };
+(globalThis as any)._upstreamChatLockState = upstreamChatLockState;
+
+async function acquireUpstreamChatLock(requestId: string): Promise<() => void> {
+  let releaseCurrent!: () => void;
+  const current = new Promise<void>(resolve => {
+    releaseCurrent = resolve;
+  });
+  const previous = upstreamChatLockState.tail;
+  upstreamChatLockState.tail = previous.catch(() => {}).then(() => current);
+  const waitStart = Date.now();
+  devLog('upstream.lock.wait', { requestId });
+  await previous.catch(() => {});
+  devLog('upstream.lock.acquired', { requestId, waitedMs: Date.now() - waitStart });
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    devLog('upstream.lock.released', { requestId });
+    releaseCurrent();
+  };
+}
+
+function releaseWhenStreamFinishes(stream: ReadableStream, release: () => void): ReadableStream {
+  const reader = stream.getReader();
+  return new ReadableStream({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          release();
+          controller.close();
+        } else {
+          controller.enqueue(value);
+        }
+      } catch (err) {
+        release();
+        controller.error(err);
+      }
+    },
+    async cancel(reason) {
+      release();
+      await reader.cancel(reason).catch(() => {});
+    }
+  });
+}
 
 export function updateSessionParent(sessionId: string, parentId: string | null) {
   if (sessionId) {
@@ -60,6 +108,19 @@ export interface QwenPayload {
 
 let cachedModels: any[] | null = null;
 let lastModelsFetch = 0;
+
+const COMMERCIAL_MODEL_ALIASES: Record<string, string> = {
+  'qwen3.7-plus-preview': 'qwen-latest-series-invite-beta-v16',
+  'qwen3.7-max-preview': 'qwen-latest-series-invite-beta-v24',
+};
+
+export function resolveQwenModelId(modelId: string): string {
+  const noThinkingSuffix = '-no-thinking';
+  const hasNoThinkingSuffix = modelId.endsWith(noThinkingSuffix);
+  const baseModelId = hasNoThinkingSuffix ? modelId.slice(0, -noThinkingSuffix.length) : modelId;
+  const resolvedBaseModelId = COMMERCIAL_MODEL_ALIASES[baseModelId.toLowerCase()] || baseModelId;
+  return resolvedBaseModelId;
+}
 
 export async function disableNativeTools(): Promise<void> {
   const { headers } = await getQwenHeaders();
@@ -140,9 +201,24 @@ export async function fetchQwenModels(): Promise<any[]> {
       owned_by: m.owned_by || 'qwen'
     }));
 
-    // Add -no-thinking versions for models that support thinking
-    const extendedModels = [...models];
-    for (const m of models) {
+    const existingModelIds = new Set(models.map((m: any) => m.id));
+    for (const [commercialId, upstreamId] of Object.entries(COMMERCIAL_MODEL_ALIASES)) {
+      if (existingModelIds.has(upstreamId) && !existingModelIds.has(commercialId)) {
+        const upstreamModel = models.find((m: any) => m.id === upstreamId);
+        models.push({
+          ...upstreamModel,
+          id: commercialId,
+        });
+        existingModelIds.add(commercialId);
+      }
+    }
+
+    const hiddenUpstreamModelIds = new Set(Object.values(COMMERCIAL_MODEL_ALIASES));
+    const publicModels = models.filter((m: any) => !hiddenUpstreamModelIds.has(m.id));
+
+    // Add -no-thinking versions for public models
+    const extendedModels = [...publicModels];
+    for (const m of publicModels) {
       extendedModels.push({
         ...m,
         id: `${m.id}-no-thinking`
@@ -161,8 +237,12 @@ export async function createQwenStream(
   prompt: string, 
   enableThinking: boolean, 
   modelId: string,
-  forcedParentId?: string | null
+  forcedParentId?: string | null,
+  requestId: string = uuidv4()
 ): Promise<{ stream: ReadableStream, headers: Record<string, string>, uiSessionId: string }> {
+  const releaseLock = await acquireUpstreamChatLock(requestId);
+
+  try {
   const { headers, chatSessionId, parentMessageId } = await getQwenHeaders(forcedParentId === null);
 
   let actualParentId: string | null = parentMessageId;
@@ -175,7 +255,7 @@ export async function createQwenStream(
 
   const timestamp = Math.floor(Date.now() / 1000);
   const fid = uuidv4();
-  const model = modelId.replace('-no-thinking', '');
+  const model = resolveQwenModelId(modelId);
 
   const payload: QwenPayload = {
     stream: true,
@@ -222,6 +302,19 @@ export async function createQwenStream(
     ? `https://chat.qwen.ai/api/v2/chat/completions?chat_id=${chatSessionId}`
     : 'https://chat.qwen.ai/api/v2/chat/completions';
 
+  devLog('upstream.request', {
+    requestId,
+    url: chatSessionId ? 'https://chat.qwen.ai/api/v2/chat/completions?chat_id=[redacted]' : url,
+    model,
+    enableThinking,
+    chatSessionId: chatSessionId ? '[present]' : '[new]',
+    parentId: actualParentId ? '[present]' : null,
+    forcedParentId: forcedParentId === undefined ? '[undefined]' : forcedParentId,
+    promptChars: prompt.length,
+    promptHash: hashText(prompt),
+    promptSnippet: snippet(prompt, 1200)
+  });
+
   const response = await fetch(url, {
     method: 'POST',
     headers: {
@@ -245,10 +338,29 @@ export async function createQwenStream(
     body: JSON.stringify(payload)
   });
 
+  devLog('upstream.response.headers', {
+    requestId,
+    status: response.status,
+    statusText: response.statusText,
+    contentType: response.headers.get('content-type') || '',
+  });
+
   if (!response.ok || !response.body) {
     const errText = await response.text().catch(() => '');
+    devLog('upstream.response.error_body', {
+      requestId,
+      status: response.status,
+      statusText: response.statusText,
+      body: snippet(errText, 2000)
+    });
+    releaseLock();
     throw new Error(`Failed to fetch from Qwen: ${response.status} ${response.statusText} - ${errText}`);
   }
 
-  return { stream: response.body, headers, uiSessionId: chatSessionId };
+  return { stream: releaseWhenStreamFinishes(response.body, releaseLock), headers, uiSessionId: chatSessionId };
+  } catch (err: any) {
+    devLog('upstream.request.exception', { requestId, message: err?.message || String(err), stack: err?.stack || '' });
+    releaseLock();
+    throw err;
+  }
 }

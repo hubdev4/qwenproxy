@@ -31,6 +31,14 @@ export class StreamingToolParser {
   private activeToolEnd = '</tool_call>';
   private emittedToolCallCount = 0;
 
+  private shouldSuppressProtocolFragment(text: string): boolean {
+    return text.includes('✨')
+      || text.includes('<tool_call')
+      || text.includes('</tool_call>')
+      || /"arguments"\s*:/.test(text)
+      || /"name"\s*:/.test(text);
+  }
+
   private findNextStart(): { index: number; start: string; end: string } | null {
     let best: { index: number; start: string; end: string } | null = null;
     for (const syntax of this.TOOL_SYNTAXES) {
@@ -71,7 +79,7 @@ export class StreamingToolParser {
         if (startMatch) {
           // Found tool start. Everything before it is text (if no tools emitted yet)
           const textToEmit = this.buffer.substring(0, startMatch.index);
-          if (textToEmit && this.emittedToolCallCount === 0) {
+          if (textToEmit && this.emittedToolCallCount === 0 && !this.shouldSuppressProtocolFragment(textToEmit)) {
             result.text += textToEmit;
           }
           this.insideTool = true;
@@ -84,7 +92,7 @@ export class StreamingToolParser {
           const flushIndex = this.buffer.length - partialLength;
 
           const textToEmit = this.buffer.substring(0, flushIndex);
-          if (textToEmit && this.emittedToolCallCount === 0) {
+          if (textToEmit && this.emittedToolCallCount === 0 && !this.shouldSuppressProtocolFragment(textToEmit)) {
             result.text += textToEmit;
           }
           this.buffer = this.buffer.substring(flushIndex);
@@ -104,7 +112,7 @@ export class StreamingToolParser {
 
               if (toolCallObj.arguments) {
                 toolArgs = typeof toolCallObj.arguments === 'string'
-                  ? JSON.parse(toolCallObj.arguments)
+                  ? (() => { try { return JSON.parse(toolCallObj.arguments); } catch { return {}; } })()
                   : toolCallObj.arguments;
               } else {
                 const { name, ...rest } = toolCallObj;
@@ -119,10 +127,8 @@ export class StreamingToolParser {
               this.emittedToolCallCount++;
             }
           } catch (e) {
-            console.warn(`[StreamingToolParser] Parsing failed for: ${toolJsonStr}`, e);
-            // If it fails, we treat it as text if no tools were emitted yet, 
-            // but this is tricky in a streaming context. 
-            // For now, we just log and move on.
+            // Malformed tool JSON between delimiters — silently skip.
+            // This can happen when the model emits partial or corrupted tool markers.
           }
           
           this.insideTool = false;
@@ -172,11 +178,11 @@ export class StreamingToolParser {
             this.emittedToolCallCount++;
           }
         } catch (e) {
-          if (this.emittedToolCallCount === 0) {
-            result.text = this.activeToolStart + this.buffer;
-          }
+          // Malformed internal tool markup must not leak as assistant content.
+          // Returning empty lets the caller retry or finish without exposing
+          // protocol delimiters to OpenAI clients.
         }
-      } else if (this.emittedToolCallCount === 0) {
+      } else if (this.emittedToolCallCount === 0 && !this.shouldSuppressProtocolFragment(this.buffer)) {
         result.text = this.buffer;
       }
     }

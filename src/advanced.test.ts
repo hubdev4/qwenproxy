@@ -59,10 +59,10 @@ test('multiturn-thinking-tools: maintains reasoning_content history', async () =
 
     // Validate that the full conversation history is serialized, including
     // previous assistant reasoning/tool-call context and the tool response.
-    assert.ok(capturedPrompt.includes('User: hello'), 'Must include previous user message');
+    assert.ok(capturedPrompt.includes('<|user|>\nhello\n<|end|>'), 'Must include previous user message');
     assert.ok(capturedPrompt.includes('<think>\nthinking about hello\n</think>'), 'Must include previous thinking');
     assert.ok(capturedPrompt.includes('তত{"name": "test", "arguments": {}}✨'), 'Must include previous tool call');
-    assert.ok(capturedPrompt.includes('Tool Response (test): success'), 'Must include tool response signature');
+    assert.ok(capturedPrompt.includes('<|tool_result name="test"|>\nsuccess\n<|end|>'), 'Must include structured tool result');
   } finally {
     restore();
   }
@@ -250,6 +250,7 @@ test('session-parent-tracking: appends messages using response message_id as par
     const stream = new ReadableStream({
       start(c) {
         c.enqueue(new TextEncoder().encode(`data: {"response.created":{"response_id":"${mockMessageId}"}}\n\n`));
+        c.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"phase":"answer","content":"ok"}}]}\n\n'));
         c.enqueue(new TextEncoder().encode('data: [DONE]\n\n'));
         c.close();
       }
@@ -297,7 +298,7 @@ test('session-parent-tracking: appends messages using response message_id as par
     assert.strictEqual(capturedPayloads[0].parent_id, null);
     // In Turn 2, parent_id should be qwen-1001 (the ID returned in Turn 1)
     assert.strictEqual(capturedPayloads[1].parent_id, 'qwen-1001', 'Turn 2 should use response_id from Turn 1 as parent');
-    assert.strictEqual(capturedPayloads[1].messages[0].content, 'User: Turn 1\n\nAssistant: Response 1\n\nUser: Turn 2\n\n', 'Should send the full OpenAI message history');
+    assert.strictEqual(capturedPayloads[1].messages[0].content, '<|user|>\nTurn 1\n<|end|>\n\n<|assistant|>\nResponse 1\n<|end|>\n\n<|user|>\nTurn 2\n<|end|>\n\n', 'Should send the full OpenAI message history');
   } finally {
     restore();
   }
